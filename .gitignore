@@ -1,0 +1,7 @@
+WebDriverAgent/
+dd/
+shots/
+*.log
+*.png
+.DS_Store
+__pycache__/

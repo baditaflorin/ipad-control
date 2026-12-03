@@ -1,0 +1,79 @@
+# ipad-control
+
+Drive a physical iPad (tested: iPad 5th gen, iPadOS 16.7) from a Mac, as a Python library, a CLI and a stdio **MCP server**,
+so any agent (Claude Code, Codex, ...) can tap, type, scroll, take screenshots and launch apps on a real device.
+
+It is a thin layer over [WebDriverAgent](https://github.com/appium/WebDriverAgent) (Appium's fork) reached over USB with
+`iproxy`. Standard library only; no packages to install besides the Mac tools below.
+
+| file | what |
+|---|---|
+| `start-wda.sh` | clones + signs WebDriverAgent, opens the USB tunnel (`127.0.0.1:8100`), runs the runner. Keep it running. |
+| `ipadctl.py` | library + CLI + MCP server, 27 tools. `python3 ipadctl.py --help` |
+
+## Requirements
+- macOS with full Xcode (matching your macOS), a USB cable, the iPad trusted and **Developer Mode on**
+  (Settings > Privacy & Security; the switch appears after Xcode has seen the device).
+- `brew install libimobiledevice ideviceinstaller libusbmuxd` (gives `idevice_id`, `iproxy`, `ideviceinstaller`).
+- An Apple ID added in Xcode > Settings > Accounts (a free one works; the signature then lasts 7 days, re-run `start-wda.sh`).
+- On the iPad: Settings > Developer > Enable UI Automation; after the first install, trust the developer profile in
+  Settings > General > VPN & Device Management; Auto-Lock to Never.
+
+## Setup
+```
+mkdir -p ~/.config/ipad-control && cat > ~/.config/ipad-control/env <<'EOF'
+IPAD_TEAM_ID=XXXXXXXXXX            # your Apple developer team id
+IPAD_BUNDLE_PREFIX=org.yourname.wda  # unique: the stock com.facebook ids are taken on free accounts
+# IPAD_UDID=...                    # optional, default: first device from idevice_id -l
+EOF
+chmod 600 ~/.config/ipad-control/env
+./start-wda.sh        # first run clones WebDriverAgent at a pinned commit; watch build.log / run.log
+python3 ipadctl.py status
+```
+
+## Use
+CLI, every command prints JSON:
+```
+python3 ipadctl.py up                      # start tunnel + WDA if they are down
+python3 ipadctl.py screen_text             # visible labels (cheap), then
+python3 ipadctl.py tap_text "General"
+python3 ipadctl.py screenshot out=/tmp/a.png max_width=800
+python3 ipadctl.py launch com.apple.mobilesafari
+python3 ipadctl.py open_url https://example.com
+```
+MCP on the same Mac:
+```
+claude mcp add --scope user ipad -- python3 /path/to/ipad-control/ipadctl.py mcp
+# Codex, ~/.codex/config.toml:
+# [mcp_servers.ipad]
+# command = "python3"
+# args = ["/path/to/ipad-control/ipadctl.py", "mcp"]
+```
+MCP from another machine: stdio over ssh, nothing is exposed on the network:
+`command: ssh   args: [<mac-ssh-host>, python3, /path/to/ipad-control/ipadctl.py, mcp]`
+
+Coordinates are points in the current orientation (portrait iPad = 768x1024; screenshots are 2x pixels).
+
+## Rules for agents
+- Never enter the passcode, an Apple ID password or payment details: stop and ask the person.
+- There is deliberately **no `lock` tool**: with a passcode set, a locked screen stays locked until a human types the code.
+- Permission dialogs (location, camera, notifications) are the person's call: `alert text` shows it, ask first.
+- Prefer `screen_text` + `tap_text` to coordinates; use a screenshot when layout matters.
+
+## Starting WebDriverAgent needs a human (when the iPad has a passcode)
+Every time the runner starts, iOS shows **"Touch ID for XCTest - Enable UI Automation"** on the iPad and waits for a fingerprint
+or the passcode; unanswered it fails with `Timed out while enabling automation mode`. So: start WDA once, **keep it running**,
+and treat an iPad/Mac reboot, an unplugged cable or a signature renewal as events that need a person at the iPad.
+`start-wda.sh` retries a few times (each retry shows the prompt again) and then gives up.
+
+## Known limits
+- Web page content in Safari is not in the accessibility tree (`screen_text` sees only the browser chrome): use screenshots.
+- `clipboard_get` returns empty after `clipboard_set` on iOS 16; treat it as unreliable.
+- `devicectl` does not see iOS 16: use `idevice*` tools / `xcodebuild -destination id=<udid>` (what this repo does).
+- A free Apple ID signature expires after 7 days.
+- **Security:** WebDriverAgent listens on the iPad's Wi-Fi address, port 8100, **without authentication**: anyone on the same
+  network can drive the device. Use it on trusted networks only and never forward 8100 beyond localhost.
+- A device managed by an organisation (MDM) can have profiles, apps or Developer Mode removed at any time.
+
+## License
+MIT. WebDriverAgent is BSD-licensed and is cloned, not redistributed.
