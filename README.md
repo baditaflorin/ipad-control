@@ -60,11 +60,12 @@ Coordinates are points in the current orientation (portrait iPad = 768x1024; scr
 - Permission dialogs (location, camera, notifications) are the person's call: `alert text` shows it, ask first.
 - Prefer `screen_text` + `tap_text` to coordinates; use a screenshot when layout matters.
 
-## Starting WebDriverAgent needs a human (when the iPad has a passcode)
-Every time the runner starts, iOS shows **"Touch ID for XCTest - Enable UI Automation"** on the iPad and waits for a fingerprint
-or the passcode; unanswered it fails with `Timed out while enabling automation mode`. So: start WDA once, **keep it running**,
-and treat an iPad/Mac reboot, an unplugged cable or a signature renewal as events that need a person at the iPad.
-`start-wda.sh` retries a few times (each retry shows the prompt again) and then gives up.
+## Starting WebDriverAgent may need a human (iPad with a passcode)
+Observed: with **Settings > Developer > Enable UI Automation** off, every runner start shows **"Touch ID for XCTest - Enable UI Automation"**
+on the iPad and waits for a fingerprint or the passcode; unanswered it fails with `Timed out while enabling automation mode`.
+After switching that setting on, the next start showed no prompt (one observation, not a guarantee).
+Either way: start WDA once, **keep it running**, and treat an iPad/Mac reboot, an unplugged cable or a signature renewal as
+events that might need a person at the iPad. `start-wda.sh` retries a few times and then gives up.
 
 ## Known limits
 - Web page content in Safari is not in the accessibility tree (`screen_text` sees only the browser chrome): use screenshots.
