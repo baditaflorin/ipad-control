@@ -68,7 +68,7 @@ Either way: start WDA once, **keep it running**, and treat an iPad/Mac reboot, a
 events that might need a person at the iPad. `start-wda.sh` retries a few times and then gives up.
 
 ## Known limits
-- Web page content in Safari is not in the accessibility tree (`screen_text` sees only the browser chrome): use screenshots.
+- Safari page content (links, headings, paragraphs) **is** in the accessibility tree on iOS 16 once the page has loaded (verified on example.com / iana.org: `screen_text` and `tap_text` on a page link work); canvas/image-only content still needs a screenshot.
 - `clipboard_get` returns empty after `clipboard_set` on iOS 16; treat it as unreliable.
 - `devicectl` does not see iOS 16: use `idevice*` tools / `xcodebuild -destination id=<udid>` (what this repo does).
 - A free Apple ID signature expires after 7 days.
