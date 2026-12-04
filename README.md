@@ -9,7 +9,8 @@ It is a thin layer over [WebDriverAgent](https://github.com/appium/WebDriverAgen
 | file | what |
 |---|---|
 | `start-wda.sh` | clones + signs WebDriverAgent, opens the USB tunnel (`127.0.0.1:8100`), runs the runner. Keep it running. |
-| `ipadctl.py` | library + CLI + MCP server, 27 tools. `python3 ipadctl.py --help` |
+| `ipadctl.py` | library + CLI + MCP server (stdio and HTTP), 28 tools. `python3 ipadctl.py --help` |
+| `aivoicebus/` | fixed `ipad-*` verbs for [aivoicebus](https://github.com/baditaflorin/aivoicebus) `run` (open a link on a device, text, screenshot sent back as a file) |
 
 ## Requirements
 - macOS with full Xcode (matching your macOS), a USB cable, the iPad trusted and **Developer Mode on**
@@ -53,6 +54,37 @@ MCP from another machine: stdio over ssh, nothing is exposed on the network:
 `command: ssh   args: [<mac-ssh-host>, python3, /path/to/ipad-control/ipadctl.py, mcp]`
 
 Coordinates are points in the current orientation (portrait iPad = 768x1024; screenshots are 2x pixels).
+
+## Several devices (iPads, iPhones)
+List them in `~/.config/ipad-control/devices.json` (private, never commit it). One USB tunnel port per device, WebDriverAgent stays on 8100 inside each:
+```
+{"default": "ipad1", "devices": {
+  "ipad1":  {"udid": "<udid>", "port": 8100, "kind": "ipad",   "note": "front desk"},
+  "iphone1": {"udid": "<udid>", "port": 8101, "kind": "iphone", "note": "spare"}}}
+```
+`IPAD_UDID=<udid> IPAD_PORT=8101 IPAD_NAME=iphone1 ./start-wda.sh` starts one device (own `dd-iphone1/` and logs); `ipadctl.py up` does it for you.
+`ipadctl.py devices` shows every device and whether its WebDriverAgent answers; every tool takes `device` (`ipadctl.py --device iphone1 screen_text`).
+With no `devices.json` there is one device, `default`, exactly as before. Several devices need one cable each and one signing identity (7-day free signature per device).
+
+## MCP over HTTP (other machines, no ssh)
+```
+python3 ipadctl.py serve                 # binds the Tailscale IPv4 (or 127.0.0.1 without a tailnet); --bind/--port to choose
+```
+`POST /mcp` with JSON-RPC and `Authorization: Bearer <token>`; `GET /healthz` answers `{"ok":true}` without a token. The token is
+generated on first start into `~/.config/ipad-control/token` (mode 600, never printed; or set `IPAD_TOKEN`/`IPAD_TOKEN_FILE`).
+It refuses `0.0.0.0`/`::`. Do not publish the port beyond the tailnet, and restrict it in the tailnet policy to the machines that need it.
+WebDriverAgent itself stays on `127.0.0.1`: only the 28 tools are reachable, not a shell and not raw WDA.
+
+## aivoicebus (no MCP needed)
+`aivoicebus/install.sh` writes `run.d/ipad-*.json` for the aivoicebus worker (restart the worker afterwards). Then from any allowed machine:
+```
+aivoicebus run MAC -- ipad-devices
+aivoicebus run MAC -- ipad-text ipad1                       # what is on screen, as text
+aivoicebus run MAC -- ipad-open ipad1 https://example.com   # open a link on the device
+aivoicebus run MAC -- ipad-open-shot ipad1 https://example.com me-host/claude.ab12   # open, wait, send the screenshot as a file to that session
+```
+Fixed verbs only (devices, status, text, home, open, shot, open-shot): nothing types, taps or answers a dialog. `text` and screenshots show
+whatever is on the screen, including personal widgets: keep the worker's allowed senders to your own machines.
 
 ## Rules for agents
 - Never enter the passcode, an Apple ID password or payment details: stop and ask the person.

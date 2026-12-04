@@ -4,16 +4,63 @@
 Needs only the Python 3 standard library plus the tools already on this Mac
 (iproxy, ideviceinstaller, sips). WebDriverAgent must be running: `ipadctl up`.
 
-CLI    : ipadctl.py <command> [args]      (every command prints JSON; --help lists them)
+CLI    : ipadctl.py [--device NAME] <command> [args]   (every command prints JSON; --help lists them)
 MCP    : ipadctl.py mcp                   (stdio server; register as a command in any MCP client)
-Remote : ssh <this-mac> python3 ~/ipad-control/ipadctl.py mcp   (stdio over ssh, nothing is exposed)
+HTTP   : ipadctl.py serve [--bind ADDR] [--port N]   (MCP over HTTP, bearer token, tailnet address only)
+Many devices: ~/.config/ipad-control/devices.json lists them (see README); every tool takes an optional `device`.
 Coordinates are POINTS in the current orientation (portrait iPad = 768x1024; screenshots are 2x pixels).
 """
-import base64, json, os, re, subprocess, sys, time, urllib.error, urllib.request
+import base64, hmac, json, os, re, secrets, subprocess, sys, threading, time, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+CONF_DIR = os.environ.get("IPAD_CONF_DIR", os.path.expanduser("~/.config/ipad-control"))
+def _first_usb_udid():
+    try:
+        return subprocess.run(["idevice_id", "-l"], capture_output=True, text=True).stdout.split("\n")[0].strip()
+    except OSError:  # idevice_id not on PATH (a restricted environment): the device must then come from devices.json
+        return ""
+
+
+_DEFAULT_UDID = os.environ.get("IPAD_UDID") or _first_usb_udid()
+# Current device. select_device() switches these; every call runs under _LOCK so one request at a time uses them.
 BASE = os.environ.get("IPAD_WDA_URL", "http://127.0.0.1:8100")
-UDID = os.environ.get("IPAD_UDID") or subprocess.run(["idevice_id", "-l"], capture_output=True, text=True).stdout.split("\n")[0].strip()
+UDID = _DEFAULT_UDID
+DEVICE = "default"
+_LOCK = threading.RLock()
+
+
+def load_devices():
+    """{name: {udid, port, kind, note}} from devices.json; with no file, the one device of the env/USB (port 8100)."""
+    try:
+        d = json.load(open(os.path.join(CONF_DIR, "devices.json")))
+    except (OSError, ValueError):
+        return {"default": {"udid": _DEFAULT_UDID, "port": 8100, "kind": "ipad", "note": ""}}
+    return {n: {"udid": v.get("udid", ""), "port": int(v.get("port", 8100)), "kind": v.get("kind", "ipad"),
+                "note": v.get("note", "")} for n, v in d.get("devices", {}).items()}
+
+
+def default_device():
+    try:
+        d = json.load(open(os.path.join(CONF_DIR, "devices.json"))).get("default")
+    except (OSError, ValueError):
+        d = None
+    devs = load_devices()
+    return d if d in devs else next(iter(devs))
+
+
+def select_device(name=None):
+    """Point the module at a registered device (by name); None = IPAD_DEVICE env or the registry default."""
+    global BASE, UDID, DEVICE
+    name = name or os.environ.get("IPAD_DEVICE") or default_device()
+    devs = load_devices()
+    if name not in devs:
+        raise IpadError(f"unknown device {name!r}; known: {', '.join(devs)}")
+    v = devs[name]
+    DEVICE, UDID = name, v["udid"]
+    BASE = os.environ.get("IPAD_WDA_URL") if name == "default" and os.environ.get("IPAD_WDA_URL") else f"http://127.0.0.1:{v['port']}"
+    return v
+
+
 SHOT_DIR = os.environ.get("IPAD_SHOT_DIR", os.path.join(HERE, "shots"))
 TEXT_TYPES = ("StaticText", "Button", "Link", "TextField", "SecureTextField", "TextView", "Switch", "Cell",
               "SearchField", "Image", "Other", "Window", "NavigationBar", "Alert", "TabBar", "Tab", "Toggle")
@@ -49,29 +96,27 @@ def wda_up():
         return False
 
 
-_sid = None
+_sids = {}
 
 
 def sid():
-    global _sid
-    if _sid:
-        return _sid
+    if _sids.get(BASE):
+        return _sids[BASE]
     s = _http("GET", "/status").get("sessionId")
     if not s:
         r = _http("POST", "/session", {"capabilities": {}})
         s = r.get("sessionId") or r["value"]["sessionId"]
-    _sid = s
+    _sids[BASE] = s
     return s
 
 
 def S(method, path, body=None, timeout=60):
     """Session call; recreates the session once if it went stale."""
-    global _sid
     try:
         return _http(method, f"/session/{sid()}{path}", body, timeout).get("value")
     except IpadError as e:
         if "invalid session" in str(e).lower() or "404" in str(e) and "session" in str(e).lower():
-            _sid = None
+            _sids.pop(BASE, None)
             return _http(method, f"/session/{sid()}{path}", body, timeout).get("value")
         raise
 
@@ -129,8 +174,9 @@ def up(wait=90):
     """Make sure the tunnel and WebDriverAgent are running (starts start-wda.sh in the background if not)."""
     if wda_up():
         return {"wda": "already running"}
+    env = dict(os.environ, IPAD_UDID=UDID, IPAD_PORT=BASE.rsplit(":", 1)[-1], IPAD_NAME="" if DEVICE == "default" else DEVICE)
     subprocess.Popen(["/bin/zsh", os.path.join(HERE, "start-wda.sh")], stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+                     stderr=subprocess.DEVNULL, start_new_session=True, env=env)
     end = time.time() + wait
     while time.time() < end:
         time.sleep(3)
@@ -138,6 +184,19 @@ def up(wait=90):
             return {"wda": "started"}
     raise IpadError("WDA did not come up in time: iPad unplugged/locked, Trust/Developer Mode lost, or signing expired "
                     "(see run.log and build.log next to start-wda.sh)")
+
+
+def devices():
+    """Every registered device (iPad, iPhone, ...) with its kind, note and whether its WebDriverAgent answers now."""
+    out = {}
+    for n, v in load_devices().items():
+        with _LOCK:
+            keep = (DEVICE, UDID, BASE)
+            select_device(n)
+            up_now = wda_up()
+            globals().update(DEVICE=keep[0], UDID=keep[1], BASE=keep[2])
+        out[n] = {"kind": v["kind"], "note": v["note"], "wda_up": up_now}
+    return {"default": default_device(), "devices": out}
 
 
 def status():
@@ -312,6 +371,8 @@ T = lambda d, **x: {"type": "string", "description": d, **x}
 B = lambda d, **x: {"type": "boolean", "description": d, **x}
 
 TOOLS = {
+    "devices": (devices, "List the registered devices (iPads, iPhones) and whether each one's WebDriverAgent answers. "
+                         "Every other tool takes an optional `device` (a name from this list).", P()),
     "status": (status, "Device state: iOS, battery, orientation, locked, active app.", P()),
     "up": (up, "Start the tunnel + WebDriverAgent if they are not running.", P()),
     "screenshot": (screenshot, "Screenshot of the iPad (returned as an image over MCP; file path in CLI).",
@@ -348,17 +409,67 @@ TOOLS = {
 
 
 def call_tool(name, args):
-    fn = TOOLS[name][0]
     import inspect
+    args = dict(args or {})
+    dev = args.pop("device", None)
+    fn = TOOLS[name][0]
     ok = inspect.signature(fn).parameters
-    return fn(**{k: v for k, v in (args or {}).items() if k in ok})
+    with _LOCK:  # one request at a time owns BASE/UDID
+        if name != "devices":
+            select_device(dev)
+        return fn(**{k: v for k, v in args.items() if k in ok})
+
+
+def tool_schemas():
+    out = []
+    for n, (_, d, sch) in TOOLS.items():
+        sch = json.loads(json.dumps(sch))
+        if n != "devices":
+            sch["properties"]["device"] = {"type": "string", "description": "device name from `devices` (default: the registry default)"}
+        out.append({"name": n, "description": d, "inputSchema": sch})
+    return out
+
+
+INSTRUCTIONS = ("Controls physical iPads/iPhones (iPadOS/iOS 16+) through WebDriverAgent; `devices` lists them and every tool takes an "
+                "optional `device`. Prefer screen_text and tap_text over coordinates; take a screenshot when layout matters. "
+                "Never enter passwords or approve permission/payment dialogs without the user's say-so. "
+                "If the screen shows 'Enter Passcode', stop and ask the user.")
+
+
+def mcp_handle(m):
+    """One JSON-RPC message -> response dict, or None for a notification (shared by stdio and HTTP)."""
+    mid, meth = m.get("id"), m.get("method", "")
+    if mid is None:
+        return None
+    ok = lambda r: {"jsonrpc": "2.0", "id": mid, "result": r}
+    if meth == "initialize":
+        return ok({"protocolVersion": (m.get("params") or {}).get("protocolVersion", "2024-11-05"),
+                   "capabilities": {"tools": {}}, "serverInfo": {"name": "ipadctl", "version": "0.2.0"},
+                   "instructions": INSTRUCTIONS})
+    if meth == "tools/list":
+        return ok({"tools": tool_schemas()})
+    if meth == "tools/call":
+        p = m.get("params") or {}
+        name, args = p.get("name"), p.get("arguments") or {}
+        try:
+            if name not in TOOLS:
+                raise IpadError(f"unknown tool {name}")
+            res = call_tool(name, args)
+            if name == "screenshot":
+                content = [{"type": "image", "data": base64.b64encode(open(res, "rb").read()).decode(), "mimeType": "image/png"},
+                           {"type": "text", "text": json.dumps({"file": res})}]
+            else:
+                content = [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
+            return ok({"content": content})
+        except Exception as e:
+            return ok({"isError": True, "content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}]})
+    if meth == "ping":
+        return ok({})
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {meth}"}}
 
 
 # ---------------------------------------------------------------- MCP stdio server
 def mcp_serve():
-    def send(o):
-        sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
-
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -367,39 +478,80 @@ def mcp_serve():
             m = json.loads(line)
         except ValueError:
             continue
-        mid, meth = m.get("id"), m.get("method", "")
-        if mid is None:
-            continue  # notification
-        if meth == "initialize":
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "protocolVersion": (m.get("params") or {}).get("protocolVersion", "2024-11-05"),
-                "capabilities": {"tools": {}}, "serverInfo": {"name": "ipadctl", "version": "0.1.0"},
-                "instructions": "Controls one physical iPad (iPadOS 16) through WebDriverAgent. Prefer screen_text and tap_text "
-                                "over coordinates; take a screenshot when layout matters. Never enter passwords or approve "
-                                "permission/payment dialogs without the user's say-so. If the screen shows 'Enter Passcode', stop and ask the user."}})
-        elif meth == "tools/list":
-            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
-                {"name": n, "description": d, "inputSchema": sch} for n, (_, d, sch) in TOOLS.items()]}})
-        elif meth == "tools/call":
-            p = m.get("params") or {}
-            name, args = p.get("name"), p.get("arguments") or {}
+        r = mcp_handle(m)
+        if r is not None:
+            sys.stdout.write(json.dumps(r) + "\n"); sys.stdout.flush()
+
+
+# ---------------------------------------------------------------- MCP over HTTP (bearer token, tailnet address)
+def _token():
+    """The bearer token: IPAD_TOKEN env, else <conf>/token (created mode 600 on first use; never printed)."""
+    t = os.environ.get("IPAD_TOKEN")
+    if t:
+        return t.strip()
+    path = os.environ.get("IPAD_TOKEN_FILE", os.path.join(CONF_DIR, "token"))
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_urlsafe(32) + "\n")
+    return open(path).read().strip()
+
+
+def _tailnet_ip():
+    for exe in ("tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"):
+        try:
+            r = subprocess.run([exe, "ip", "-4"], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.split()[0]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def http_serve(bind=None, port=8765):
+    """POST /mcp (JSON-RPC) with `Authorization: Bearer <token>`. Binds one address: the Tailscale IPv4 by default,
+    127.0.0.1 if there is no tailnet. Refuses wildcard addresses. GET /healthz answers {"ok":true} with no token."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    bind = bind or _tailnet_ip() or "127.0.0.1"
+    if bind in ("0.0.0.0", "::", ""):
+        raise SystemExit("refusing to listen on a wildcard address; give the tailnet or loopback address")
+    token = _token()
+    expect = ("Bearer " + token).encode()
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, obj):
+            b = json.dumps(obj).encode()
+            self.send_response(code); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+        def do_GET(self):
+            self._send(200, {"ok": True}) if self.path == "/healthz" else self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path != "/mcp":
+                return self._send(404, {"error": "not found"})
+            if not hmac.compare_digest((self.headers.get("Authorization") or "").encode(), expect):
+                return self._send(401, {"error": "bad or missing token"})
             try:
-                if name not in TOOLS:
-                    raise IpadError(f"unknown tool {name}")
-                res = call_tool(name, args)
-                if name == "screenshot":
-                    path = res
-                    content = [{"type": "image", "data": base64.b64encode(open(path, "rb").read()).decode(), "mimeType": "image/png"},
-                               {"type": "text", "text": json.dumps({"file": path})}]
-                else:
-                    content = [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
-                send({"jsonrpc": "2.0", "id": mid, "result": {"content": content}})
-            except Exception as e:
-                send({"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}]}})
-        elif meth == "ping":
-            send({"jsonrpc": "2.0", "id": mid, "result": {}})
-        else:
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {meth}"}})
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 1_000_000:
+                    return self._send(413, {"error": "too large"})
+                m = json.loads(self.rfile.read(n))
+            except ValueError:
+                return self._send(400, {"error": "bad json"})
+            msgs = m if isinstance(m, list) else [m]
+            out = [r for r in (mcp_handle(x) for x in msgs) if r is not None]
+            if not out:
+                self.send_response(202); self.send_header("Content-Length", "0"); self.end_headers(); return
+            self._send(200, out if isinstance(m, list) else out[0])
+
+    srv = ThreadingHTTPServer((bind, port), H)
+    print(json.dumps({"listening": f"http://{bind}:{port}/mcp", "auth": "Bearer token from " + os.path.join(CONF_DIR, "token")}), flush=True)
+    srv.serve_forever()
 
 
 # ---------------------------------------------------------------- CLI
@@ -409,12 +561,20 @@ def cli(argv):
         for n, (_, d, sch) in TOOLS.items():
             print(f"  {n:15} {' '.join(sch['properties'])}  - {d}")
         return 0
+    if argv[0] == "--device" and len(argv) > 2:
+        os.environ["IPAD_DEVICE"] = argv[1]; argv = argv[2:]
     if argv[0] == "mcp":
         mcp_serve(); return 0
+    if argv[0] == "serve":
+        a = argv[1:]
+        http_serve(a[a.index("--bind") + 1] if "--bind" in a else None, int(a[a.index("--port") + 1]) if "--port" in a else 8765)
+        return 0
     name, rest = argv[0], argv[1:]
     if name not in TOOLS:
         print(json.dumps({"error": f"unknown command {name}"})); return 2
-    schema = TOOLS[name][2]["properties"]
+    schema = dict(TOOLS[name][2]["properties"])
+    if name != "devices":
+        schema["device"] = {"type": "string"}
     pos = [r for r in rest if "=" not in r or r.split("=", 1)[0] not in schema]
     named = dict(r.split("=", 1) for r in rest if "=" in r and r.split("=", 1)[0] in schema)
     named.update(dict(zip([p for p in schema if p not in named], pos)))
