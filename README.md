@@ -74,6 +74,10 @@ python3 ipadctl.py serve                 # binds the Tailscale IPv4 (or 127.0.0.
 generated on first start into `~/.config/ipad-control/token` (mode 600, never printed; or set `IPAD_TOKEN`/`IPAD_TOKEN_FILE`).
 It refuses `0.0.0.0`/`::`. Do not publish the port beyond the tailnet, and restrict it in the tailnet policy to the machines that need it.
 WebDriverAgent itself stays on `127.0.0.1`: only the 28 tools are reachable, not a shell and not raw WDA.
+Keep it running with launchd: `org.ipadctl.serve.plist.example` (replace `__HOME__`, copy to `~/Library/LaunchAgents/`, `launchctl bootstrap gui/$(id -u) ...`);
+`--wait-tailnet 300` makes it wait for Tailscale at login instead of falling back to loopback.
+On another Mac (needs a tailnet grant to `tcp:8765`): `client/register-remote.sh [name] [url]` reads its config from `~/.config/ipad-control/remote.env` (`IPAD_REMOTE_URL`, `IPAD_REMOTE_TOKEN_CMD`)
+, fetches the token with that command and runs `claude mcp add --transport http ...`.
 
 ## aivoicebus (no MCP needed)
 `aivoicebus/install.sh` writes `run.d/ipad-*.json` for the aivoicebus worker (restart the worker afterwards). Then from any allowed machine:

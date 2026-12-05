@@ -6,7 +6,7 @@ Needs only the Python 3 standard library plus the tools already on this Mac
 
 CLI    : ipadctl.py [--device NAME] <command> [args]   (every command prints JSON; --help lists them)
 MCP    : ipadctl.py mcp                   (stdio server; register as a command in any MCP client)
-HTTP   : ipadctl.py serve [--bind ADDR] [--port N]   (MCP over HTTP, bearer token, tailnet address only)
+HTTP   : ipadctl.py serve [--bind ADDR] [--port N] [--wait-tailnet SECS]   (MCP over HTTP, bearer token, tailnet address only)
 Many devices: ~/.config/ipad-control/devices.json lists them (see README); every tool takes an optional `device`.
 Coordinates are POINTS in the current orientation (portrait iPad = 768x1024; screenshots are 2x pixels).
 """
@@ -499,20 +499,45 @@ def _token():
 
 
 def _tailnet_ip():
+    """This machine's Tailscale IPv4 (100.64.0.0/10): the CLI if it answers with an address, else the interface list
+    (the macOS app's CLI fails under launchd's bare environment and may still exit 0)."""
+    import ipaddress
+    cgnat = ipaddress.ip_network("100.64.0.0/10")
+
+    def ok(t):
+        try:
+            return ipaddress.ip_address(t) in cgnat
+        except ValueError:
+            return False
+
     for exe in ("tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"):
         try:
             r = subprocess.run([exe, "ip", "-4"], capture_output=True, text=True, timeout=5)
-            if r.returncode == 0 and r.stdout.strip():
-                return r.stdout.split()[0]
+            t = r.stdout.split()[0] if r.returncode == 0 and r.stdout.split() else ""
+            if ok(t):
+                return t
         except (OSError, subprocess.SubprocessError):
             pass
+    try:
+        out = subprocess.run(["/sbin/ifconfig"], capture_output=True, text=True, timeout=5).stdout
+        for m in re.finditer(r"inet (\d+\.\d+\.\d+\.\d+) ", out):
+            if ok(m.group(1)):
+                return m.group(1)
+    except (OSError, subprocess.SubprocessError):
+        pass
     return None
 
 
-def http_serve(bind=None, port=8765):
+def http_serve(bind=None, port=8765, wait_tailnet=0):
     """POST /mcp (JSON-RPC) with `Authorization: Bearer <token>`. Binds one address: the Tailscale IPv4 by default,
     127.0.0.1 if there is no tailnet. Refuses wildcard addresses. GET /healthz answers {"ok":true} with no token."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    if not bind and wait_tailnet:  # at login the tailnet may come up after us: wait for it, never fall back to loopback silently
+        end = time.time() + wait_tailnet
+        while not _tailnet_ip() and time.time() < end:
+            time.sleep(3)
+        if not _tailnet_ip():
+            raise SystemExit("no Tailscale address after %ds" % wait_tailnet)
     bind = bind or _tailnet_ip() or "127.0.0.1"
     if bind in ("0.0.0.0", "::", ""):
         raise SystemExit("refusing to listen on a wildcard address; give the tailnet or loopback address")
@@ -567,7 +592,8 @@ def cli(argv):
         mcp_serve(); return 0
     if argv[0] == "serve":
         a = argv[1:]
-        http_serve(a[a.index("--bind") + 1] if "--bind" in a else None, int(a[a.index("--port") + 1]) if "--port" in a else 8765)
+        http_serve(a[a.index("--bind") + 1] if "--bind" in a else None, int(a[a.index("--port") + 1]) if "--port" in a else 8765,
+                   int(a[a.index("--wait-tailnet") + 1]) if "--wait-tailnet" in a else 0)
         return 0
     name, rest = argv[0], argv[1:]
     if name not in TOOLS:
